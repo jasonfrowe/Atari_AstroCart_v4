@@ -27,6 +27,108 @@ all of the debug logic; check that out and build it if they are needed again.
 | Math unit | build 8a (branch `mathunit`): fixed-point multiply / divide / square root / accumulator / random byte at `$0430-$043F` for carts whose header asks for it. Definition: `docs/MATHUNIT.md`. Its self-test cart (`tests/mathtest`, 12,358 register checks) passes in the a7800 fork, in simulation and **on the console** (green screen, 2026-11-14) |
 | Math unit, version 2 | build 9a: adds a trig block at `$0420-$042F` -- turn a vector by an angle (which gives sine and cosine), and the angle and length of a vector (atan2). CORDIC; logic 67% -> 73%. `tests/mathtest` (13,130 register checks) passes in the a7800 fork (its branch `cordic`), in simulation and on the console |
 | Menu: directories | build 5a: browse the card's directories, 255 entries per directory, sorted, file names as titles |
+| HALT-free bank switching, hardened | builds 9b-9h (branch `bankrace`, 2026-11-28/29): a switch lost at the end of a refill (9b), then PSRAM-served bytes too late for an NMOS 6502 (9g, 9h: a 32-byte line buffer and a hold-off). Tiger-Heli, Bomb Man, SimCity and Dungeon Stalker II, which all crashed on 9a, run; Dungeon Stalker II played through complete games on 9h (281,486 bank switches). See "Bank-switch crashes" below |
+
+## Bank-switch crashes on HALT-free switching (builds 9b-9h, 2026-11-28/29)
+
+Four carts crashed on build 9a, all SuperGame with ROM or RAM at `$4000`:
+Tiger-Heli (after 10+ minutes), Bomb Man (30-60 s), SimCity (as the game
+starts) and Dungeon Stalker II (a few minutes): corrupted tiles frozen on
+the screen, or 7800basic's yellow screen. None of them uses the High Score
+Cart (header byte 58 bit 0); Dungeon Stalker II and SimCity have only the
+SaveKey bit, and a SaveKey is a joystick-port device the cart never sees.
+Dungeon Stalker II ran without trouble on a 7800GD.
+
+**1. A switch lost at the end of a refill (9b).** A switch that arrives
+during a refill waits (`sw_pend`); the newest one wins. When a refill ended
+with one waiting, there was one clock with no copy running and the waiting
+switch about to start, and a third bank write in exactly that clock was
+dropped: `sw_pend` was cleared after the new write had set it, and the
+6502 ran the wrong bank until its next switch. Under HALT the 6502 could not
+write during a copy, so this only existed since build 4a. 7800basic switches
+to a bank and back within a few cycles, which is how one clock out of every
+243 us became a crash in seconds (Bomb Man) or minutes (Tiger-Heli). Fixed:
+a switch in that clock stays pending, and the buffer-hit compares are only
+trusted when they were made with nothing copying or pending (`hit_ok`; the
+same kind of window for two-buffer carts such as Commando). The multicart
+regression aims a third write at that clock ("third switch at a copy's
+end").
+
+**2. Bytes from PSRAM too late for the 6502 (9g, 9h).** On 9b-9f Dungeon
+Stalker II still crashed. What it took to see why:
+
+* After each crash both PSRAM dies and all three slots matched the file
+  (`verify`, `slots`): nothing was damaged, so the fault was momentary.
+* The yellow screen is 7800basic's BRK handler (`$1A` to BACKGRND, then a
+  KIL opcode). Trace mode `brk` (9d: a `$FFFE` read right after three stack
+  writes; 9c's plain `$FFFE` trigger fired on the game's own `LDA $FF00,Y`)
+  showed an RTS pulling a return address of `$2222` and a BRK at `$2223`:
+  the stack had been damaged earlier.
+* The bank-write log (`trace arm banks`, 9e): no bank write was ignored,
+  and the bank on show was the one the game had asked for.
+* Loaded over USB with HALT + copy (`devcart.py load`), the game ran past
+  205,987 switches. So the HALT-free path was at fault, though not in its
+  logic: six simulated playthroughs (`GAMERUN`, below) checked 490 million
+  cart reads against the file and found none wrong.
+* 9f counted how late the PSRAM-served bytes came: **29 clocks** after the
+  address settled at the worst, and thousands at 26 or more (simulation: 21).
+  A 6502 cycle is about 37 clocks at the cart.
+
+The bus traces from the console showed why. Sally's address outputs (NMOS)
+fall at once and rise slowly: at the start of almost every cycle the bus
+shows **old AND new** for about 5-7 clocks (`$F009` -> `$F008` -> `$F00A`),
+and now and then an address line flickers for a clock. The cart took the
+in-between address for a real one, started a PSRAM read for it, could only
+abort it after 6 clocks (an earlier abort damages the PSRAM row; build 4d),
+waited out the cool-down and read again. Modelled in the multicart
+simulation (`NMOS=7`), the yellow screen came back within a million
+instructions. Two more weaknesses showed up there: a word that arrived in
+the one clock an address line flickered was thrown away (its tag did not
+match the bus at that moment), and the read issued again came too late.
+
+The read path now (9h):
+
+* **Line buffer** (`cart_bus` `ln_*`): the 16 words (32 bytes) of one aligned
+  line, a valid bit per word. The 6502's reads of the switched bank are
+  fetched as linear bursts from the wanted word to the end of its line
+  (die 1, `x_burst`), so the next opcodes are usually already there and come
+  from registers. A burst in flight is dropped only when the bus wants a word
+  it will not bring; the old-AND-new address is at or below the real one, so
+  in the same line the real word is still to come.
+* Words are kept whatever the bus shows when they arrive; a byte goes to the
+  pins only for an address two samples agree on, as from the slots.
+* **Hold-off** (`PX_HOLD` = 5): a PSRAM read for the 6502 waits 5 clocks past
+  the start of a cycle, judged from the address bus (the first change after
+  a quiet bus; PHI2 is seen too late), so Sally's late bits are in. 4 and 6
+  were both worse in the model.
+* High Score Cart reads keep one byte with its exact address (`hx_*`): a
+  word holds two bytes, and the one not asked for may have a write waiting
+  in the queue that PSRAM has not seen.
+
+On the console (9h): Dungeon Stalker II through complete games, 281,486 bank
+switches; slowest PSRAM-served byte 26 clocks, 208 of 4.3 million at 26 or
+more. In the model: 2 wrong bytes in 183 million reads (a 2x-latency PSRAM
+read, which the model gives 1 in 64 reads and the lab measured at 0.012%,
+plus a flicker as it arrived). Logic 73% -> 77%.
+
+If it is ever needed, the next margin is to take PSRAM off the path: serve
+words the refill has already copied from the slot, or copy faster (the copy
+writes a word every second clock because of the block-RAM fault below;
+writing every clock in an order that never touches neighbours needs a bench
+test first).
+
+Simulation tools from this work (`sim/multicart`):
+
+```bash
+# a game's own code on the 6502 model with random joystick input; every cart
+# read is checked against the file (tracking the selected bank); stops at the
+# BRK handler; prints the read path around the first wrong byte
+NMOS=7 GAMERUN=15000000 GRSEED=1 ./obj_dir/Vdevcart_top IMAGE.img 1 0 GAME.a78
+```
+
+`NMOS=n` gives each cycle's address an old-AND-new phase of up to n clocks,
+inside PHI2 low. The image is made with `tools/mkfat32.py IMAGE.img --spc 8
+GAME.a78`.
 
 ## The menu and the SD card (build 3 on)
 

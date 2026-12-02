@@ -58,6 +58,7 @@ module psram_dual #(
     input  wire        x_write,      // 1-cycle, only while !busy1: write the byte x_wd at x_addr
     input  wire [7:0]  x_wd,
     input  wire [21:0] x_addr,
+    input  wire [3:0]  x_burst,      // extra words of an x_read (valid1 / dout1 per word)
     output wire        busy1,
 
     output wire [1:0]  O_psram_ck,
@@ -120,7 +121,7 @@ module psram_dual #(
                 .read((g == 1 && x_mode) ? x_read : (issued && dies[g])),
                 .write((g == 1 && x_mode) ? x_write : wr),
                 .abort((g == 1 && x_mode) ? x_abort : (abort || kill[g])),
-                .burst_n((g == 1 && x_mode) ? 4'd0 : burst_n),
+                .burst_n((g == 1 && x_mode) ? x_burst : burst_n),
                 .addr((g == 1 && x_mode) ? x_addr : addr),
                 .din((g == 1 && x_mode) ? {x_wd, x_wd} : din), .byte_write(g == 1 && x_mode),
                 .dout(dq_o), .rd_valid(v_o), .busy(b[g]),

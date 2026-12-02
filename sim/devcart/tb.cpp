@@ -297,6 +297,111 @@ int main(int argc, char **argv) {
         CHECK(seq > 400, "trace does not look like the sequential DMA we generated");
     }
 
+    // ---- bus trace, mode 3: round and round until the 6502 reads $FFFE, then 48 more ----
+    ticks(3000);
+    rp = rx_text.size();
+    uart_send({'A', 3});
+    l = wait_line(rp);
+    for (int k = 0; k < 700; k++) dma_read(0xC000 + k, 11, 7, false);
+    cpu_cycle(0xFFFC, false, 0, false);                 // (the reset vector: no trigger)
+    for (int k = 0; k < 40; k++) dma_read(0xD000 + k, 11, 7, false);
+    cpu_cycle(0xFFFE, false, 0, false);                 // a plain read of $FFFE (LDA $FF00,Y): no trigger
+    cpu_cycle(0xFFFF, false, 0, false);
+    for (int k = 0; k < 300; k++) dma_read(0xC100 + k, 11, 7, false);
+    cpu_cycle(0x1234, false, 0, false);                 // BRK: opcode, padding, three pushes, the vector
+    cpu_cycle(0x1235, false, 0, false);
+    cpu_cycle(0x01F7, true, 0x12, false);
+    dma_read(0xD100, 11, 7, false);                     // (DMA between the pushes)
+    cpu_cycle(0x01F6, true, 0x36, false);
+    cpu_cycle(0x01F5, true, 0x30, false);
+    cpu_cycle(0xFFFE, false, 0, false);
+    cpu_cycle(0xFFFF, false, 0, false);
+    for (int k = 0; k < 300; k++) dma_read(0xE000 + k, 11, 7, false);
+    ticks(3000);
+    rp = rx_text.size();
+    uart_send('Y');
+    at = rx_text.find('@', rp);
+    while (at == std::string::npos) { tick(); at = rx_text.find('@', rp); }
+    t0 = cyc;
+    tr.clear();
+    while (tr.size() < 512 && cyc - t0 < 20000000) {
+        ticks(1000);
+        tr.clear();
+        const char *p = rx_text.c_str() + at + 1;
+        unsigned long v; int nch;
+        while (sscanf(p, "%lx%n", &v, &nch) == 1 && tr.size() < 512) {
+            if (nch < 9 || p[nch] == 0) break;
+            tr.push_back(v); p += nch;
+        }
+    }
+    CHECK(tr.size() == 512, "brk trace dump incomplete (%zu)", tr.size());
+    if (tr.size() == 512) {
+        int at_brk = -1, at_rst = -1, after = 0, mono = 0;
+        for (int i = 0; i < 512; i++) {
+            unsigned a = (tr[i] >> 8) & 0xFFFF;
+            if (a == 0xFFFE) at_brk = i;                    // (the last one: the BRK's)
+            if (a == 0xFFFC) at_rst = i;
+            if (at_brk >= 0 && i > at_brk && (a & 0xF000) == 0xE000) after++;
+            if (i > 0 && (a & 0xFF00) == 0xC100 && ((tr[i - 1] >> 8) & 0xFFFF) + 1 == a) mono++;
+        }
+        unsigned last = (tr[511] >> 8) & 0xFFFF;
+        printf("brk trace: $FFFE at entry %d, $FFFC at %d, %d DMA entries after it, last $%04X, %d sequential $Cxxx steps\n",
+               at_brk, at_rst, after, last, mono);
+        CHECK(at_brk >= 440 && at_brk <= 475, "brk trace: $FFFE at entry %d, expected ~48 entries before the end", at_brk);
+        CHECK(at_rst >= 0 && at_rst < at_brk, "brk trace: the cycles before the BRK are missing");
+        bool pushes = false;
+        for (int i = (at_brk > 8 ? at_brk - 8 : 0); i < at_brk; i++) if (((tr[i] >> 8) & 0xFFFF) == 0x01F5) pushes = true;
+        CHECK(pushes, "brk trace: stopped at the plain $FFFE read, not at the BRK");
+        CHECK(mono > 250, "brk trace: the oldest entries are not in order (ring not rotated?)");
+        CHECK(last < 0xE000 + 300 && last >= 0xE000, "brk trace: kept recording after the stop ($%04X)", last);
+    }
+
+    // ---- bus trace, mode 1: the bank-write log, stopped at a BRK ----
+    ticks(3000);
+    rp = rx_text.size();
+    uart_send({'A', 1});
+    l = wait_line(rp);
+    for (int k = 0; k < 520; k++) {                     // more than the buffer: it wraps
+        cpu_cycle(0x8000 + (k & 0x3FFF), true, (uint8_t)(k & 0xFF), false);
+        cpu_cycle(0xC000, false, 0, false);
+    }
+    cpu_cycle(0x01F7, true, 0x12, false); cpu_cycle(0x01F6, true, 0x36, false); cpu_cycle(0x01F5, true, 0x30, false);
+    cpu_cycle(0xFFFE, false, 0, false); cpu_cycle(0xFFFF, false, 0, false);
+    cpu_cycle(0x8000, true, 0x77, false);               // after the BRK: not logged
+    ticks(3000);
+    rp = rx_text.size();
+    uart_send('Y');
+    at = rx_text.find('@', rp);
+    while (at == std::string::npos) { tick(); at = rx_text.find('@', rp); }
+    t0 = cyc;
+    tr.clear();
+    while (tr.size() < 512 && cyc - t0 < 20000000) {
+        ticks(1000);
+        tr.clear();
+        const char *p = rx_text.c_str() + at + 1;
+        unsigned long v; int nch;
+        while (sscanf(p, "%lx%n", &v, &nch) == 1 && tr.size() < 512) {
+            if (nch < 9 || p[nch] == 0) break;
+            tr.push_back(v); p += nch;
+        }
+    }
+    CHECK(tr.size() == 512, "bank log dump incomplete (%zu)", tr.size());
+    if (tr.size() == 512) {
+        int good = 0, ign = 0;
+        for (int i = 0; i < 512; i++) {
+            int k = 520 - 512 + i;                          // the oldest kept is write 8
+            unsigned d = tr[i] & 0xFF, a = (tr[i] >> 8) & 0xFF;
+            if (d == (unsigned)(k & 0xFF) && a == (unsigned)(((0x8000 + k) >> 8) & 0xFF)) good++;
+            ign += (tr[i] >> 22) & 1;
+        }
+        unsigned gap = (tr[300] >> 23) & 0x1FFF;
+        printf("bank log: %d of 512 entries in order, %d marked ignored, gap %u x256 clocks\n", good, ign, gap);
+        CHECK(good == 512, "bank log: entries out of order or wrong");
+        CHECK(ign == 0, "bank log: a 6502 write marked ignored");
+        // (this bench loads over USB with HALT: each switch waits out a 243 us copy = 64 x 256 clocks)
+        CHECK(gap >= 62 && gap <= 70, "bank log: gap %u x256 clocks, expected ~64 (one copy)", gap);
+    }
+
     printf("CPU halted for %ld clocks in total\n", halted_clocks);
     printf(fails ? "DEVCART SIM FAILED (%d)\n" : "DEVCART SIM PASSED\n", fails);
     delete top;

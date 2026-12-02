@@ -131,10 +131,33 @@ static SDCard sd;
 
 static int dbg_hsc = -1, dbg_last = -1;
 static bool dbg_math = false;
+// read-path history, printed at the first wrong byte (GAMERUN)
+struct PxEv { long c; uint16_t a; uint8_t phi2, want, xr, xa, v1, hit, selp, dq; uint16_t paddr; };
+static PxEv pxh[400]; static int pxh_n = 0;
+static bool race_watch = false;   // count clocks where a bank switch meets a pending copy's start
+static long race_hit = 0, race_breq = -1, race_start = -1;
 static void tick() {
     top->clk27 = 0; top->eval();
     top->clk27 = 1; top->eval();
     cyc++;
+    {
+        auto r = top->rootp;
+        PxEv &e = pxh[pxh_n++ % 400];
+        e = {cyc, top->a, top->phi2, (uint8_t)r->devcart_top__DOT__px_want, (uint8_t)r->devcart_top__DOT__x_read,
+             (uint8_t)r->devcart_top__DOT__x_abort, (uint8_t)r->devcart_top__DOT__px_valid,
+             (uint8_t)r->devcart_top__DOT__u_bus__DOT__px_hit, (uint8_t)r->devcart_top__DOT__u_bus__DOT__selp_r,
+             (uint8_t)top->d__out, (uint16_t)r->devcart_top__DOT__px_addr};
+    }
+    if (race_watch) {
+        auto r = top->rootp;
+        if (r->devcart_top__DOT__breq_q && !r->devcart_top__DOT__cp_active && r->devcart_top__DOT__sw_pend) race_hit++;
+        if (r->devcart_top__DOT__breq_q) race_breq = cyc;
+        if (!r->devcart_top__DOT__cp_active && r->devcart_top__DOT__sw_pend && race_start < 0) race_start = cyc;
+        if (getenv("RACEDBG")) {
+            if (r->devcart_top__DOT__breq_q) fprintf(stderr, "  @%ld breq_q (cp_active %d sw_pend %d)\n", cyc, r->devcart_top__DOT__cp_active, r->devcart_top__DOT__sw_pend);
+            if (!r->devcart_top__DOT__cp_active && r->devcart_top__DOT__sw_pend) fprintf(stderr, "  @%ld pending copy starts\n", cyc);
+        }
+    }
     sd.tick(top->sd_cs, top->sd_sck, top->sd_mosi);
     top->sd_miso = sd.miso;
     if (dbg_math) {
@@ -167,11 +190,20 @@ static bool dma_on = false;       // model MARIA's DMA starting at the end of ra
 
 // One 6502 cycle (45 clocks, PHI2 high for the second half). A14/A15 arrive a
 // clock late now and then, as on the board.
+static int nk = 0;                 // (this cycle's settling clocks, inside PHI2 low)
+static int nmos = 0;               // NMOS=n: address bits rise up to n clocks late (the console: old & new for ~5-7 clocks)
 static uint8_t bus_cycle(uint16_t a, bool write, uint8_t wdata) {
     top->halt = 1;
     top->phi2 = 0;
     top->rw = write ? 0 : 1;
-    if (rand() % 4 == 0) { top->a = (top->a & 0xC000) | (a & 0x3FFF); tick(); }
+    if (nmos) {
+        // Sally's address outputs: falling bits settle at once, rising ones late
+        // (bus traces, build 9d: e.g. $F009 -> $F008 for 5 clocks -> $F00A)
+        uint16_t old = top->a;
+        nk = rand() % (nmos + 1);
+        if (nk > 7) nk = 7;
+        if (nk) { top->a = old & a; ticks(nk); }
+    } else if (rand() % 4 == 0) { top->a = (top->a & 0xC000) | (a & 0x3FFF); tick(); }
     top->a = a;
     // MARIA's DMA (console capture build2h_hsdll_03, the last cycle of an INC):
     // HALT falls at the START of the 6502's last cycle (0-3 clocks after the
@@ -184,7 +216,8 @@ static uint8_t bus_cycle(uint16_t a, bool write, uint8_t wdata) {
     // 559 ns = 37.7 clocks: 17 low, 21 high (the cart has to answer a read from
     // PSRAM inside one of these during a HALT-free bank switch)
     if (dma_a) { ticks(rand() % 4); top->halt = 0; ticks(5); }
-    else ticks(7);
+    else ticks(7 - (nmos ? nk : 0));          // (the cycle keeps its length)
+    nk = 0;
     while (top->halt_pull) { top->halt = 0; tick(); halt_clocks++; }
     if (!dma_a) top->halt = 1;
     ticks(9);
@@ -235,6 +268,14 @@ static bool launched = false;
 // display-list interrupts, the joystick. One bus cycle counts as one CPU cycle.
 static bool real_menu = false;
 static bool run_game = false;         // MATHTEST: the 6502 runs the launched game (MSTAT modelled)
+// GAMERUN: every cart read the running game makes is checked against the file
+struct Game;
+static const Game *gchk = nullptr;
+static int gchk_bank = -1;            // the bank the game last selected (SuperGame)
+static long gchk_bad = 0, gchk_n = 0, gchk_sw = 0;
+static bool gchk_yellow = false;
+static int gchk_expect(uint16_t a);
+static void gchk_set(uint8_t v);
 static long cpu_cyc = 0, frame_no = 0;
 static int joy = 0xFF;               // SWCHA (active low: bit 4 up, 5 down, 6 left, 7 right)
 static bool fire = false;
@@ -278,6 +319,30 @@ uint8_t read6502(uint16_t a) {
         }
         return ram[a];
     }
+    if (gchk && a >= 0x4000) {
+        int e = gchk_expect(a);
+        if (e >= 0) {
+            gchk_n++;
+            if (!last_driven || v != (uint8_t)e) {
+                gchk_bad++;
+                if (gchk_bad == 1) {
+                    fprintf(stderr, "   clock   addr  phi2 want x_read x_abort valid1 hit selp px_addr  d\n");
+                    for (int k = 0; k < 400; k++) {
+                        PxEv &e = pxh[(pxh_n + k) % 400];
+                        fprintf(stderr, "   %ld  $%04X  %d    %d    %d      %d       %d      %d   %d    $%04X   %02X\n",
+                                e.c, e.a, e.phi2, e.want, e.xr, e.xa, e.v1, e.hit, e.selp, e.paddr, e.dq);
+                    }
+                }
+                if (gchk_bad <= 20) {
+                    auto r = top->rootp;
+                    fprintf(stderr, "WRONG BYTE @%ld (cpu cycle %ld): $%04X reads %02X%s, bank %d has %02X; px_act %d sw_pend %d cp_active %d cp_bank %d slot1 %d\n",
+                            cyc, cpu_cyc, a, v, last_driven ? "" : " (not driven)", gchk_bank, e,
+                            (int)r->devcart_top__DOT__px_act, (int)r->devcart_top__DOT__sw_pend, (int)r->devcart_top__DOT__cp_active,
+                            (int)r->devcart_top__DOT__cp_bank, (int)r->devcart_top__DOT__slot1_bank);
+                }
+            }
+        }
+    }
     return v;
 }
 void write6502(uint16_t a, uint8_t v) {
@@ -285,6 +350,8 @@ void write6502(uint16_t a, uint8_t v) {
     cpu_cyc++;
     if (a < 0x4000) ram[a] = v;
     if (a == 0x1FFF) marker = v;
+    if (gchk && a == 0x0020 && v == 0x1A) gchk_yellow = true;
+    if (gchk && a >= 0x8000 && a < 0xC000) { gchk_sw++; gchk_set(v); }
     if (a == 0x0460 && v == 5) launched = true;
 }
 
@@ -408,6 +475,15 @@ static void check_read(const Game &g, uint16_t a, int bank, const char *what) {
           last_driven ? "" : " (not driven)", e);
 }
 
+static int gchk_expect(uint16_t a) {
+    const Game &g = *gchk;
+    if (a >= 0xC000) return g.at(g.bC, a & 0x3FFF);
+    if (a >= 0x8000) return g.at(gchk_bank, a & 0x3FFF);
+    if (g.win == 1) return g.at(g.b4, a & 0x3FFF);
+    return -1;
+}
+static void gchk_set(uint8_t v) { gchk_bank = (v & gchk->mask) + gchk->add; }
+
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
     if (argc < 5) { fprintf(stderr, "usage: %s IMAGE HC GAME FILE.a78...\n", argv[0]); return 2; }
@@ -466,6 +542,7 @@ int main(int argc, char **argv) {
     dbg_math = getenv("DBGMATH") != nullptr;
     if (getenv("DBGHSC")) dbg_hsc = (int)strtol(getenv("DBGHSC"), nullptr, 16);
     dma_on = getenv("NODMA") == nullptr;
+    if (getenv("NMOS")) nmos = atoi(getenv("NMOS"));
     if (getenv("CPUHI")) cpu_hi = atoi(getenv("CPUHI"));
     if (getenv("AGLITCH")) aglitch = atoi(getenv("AGLITCH"));
     late_phi2 = getenv("LATEPHI2") ? atoi(getenv("LATEPHI2")) : 2;
@@ -648,6 +725,42 @@ int main(int argc, char **argv) {
     int rv = g.act ? (g.act_at(0xFFFC, 0) | (g.act_at(0xFFFD, 0) << 8)) : (g.at(g.bC, 0x3FFC) | (g.at(g.bC, 0x3FFD) << 8));
     printf("launched: pc $%04X (the game's reset vector $%04X)\n", pc, rv);
     CHECK(launched && pc == rv, "launch");
+    if (const char *gr = getenv("GAMERUN")) {
+        // run the game with random joystick input; every read of the cart is checked
+        run_game = true;
+        gchk = &g; gchk_bank = g.b8;
+        if (getenv("GRSEED")) srand(atoi(getenv("GRSEED")));     // (a different playthrough and DMA pattern)
+        long n = atol(gr), i = 0;
+        long last_frame = -1;
+        for (; i < n && !gchk_yellow; i++) {
+            step6502(); console_step();
+            if (frame_no != last_frame) {
+                last_frame = frame_no;
+                if (frame_no % 6 == 0) {
+                    int r = rand() % 10;
+                    joy = 0xFF & ~(r < 6 ? (0x10 << (rand() % 4)) : 0);
+                    fire = rand() % 3 == 0;
+                }
+                if (frame_no % 600 == 0)
+                    fprintf(stderr, "  frame %ld: %ld instructions, %ld cart reads checked, %ld wrong, %ld bank writes, pc $%04X\n",
+                            frame_no, i, gchk_n, gchk_bad, gchk_sw, pc);
+            }
+        }
+        {
+            auto r = top->rootp;
+            printf("PSRAM-served reads: %u, slowest byte %d clocks after the address settled, %d at 26 or later\n",
+                   (unsigned)r->devcart_top__DOT__u_bus__DOT__c_px_reads, (int)r->devcart_top__DOT__u_bus__DOT__c_px_max,
+                   (int)r->devcart_top__DOT__u_bus__DOT__c_px_late);
+        }
+        printf("gamerun: %ld instructions, %ld frames, %ld cart reads checked, %ld wrong, %ld bank writes%s\n",
+               i, frame_no, gchk_n, gchk_bad, gchk_sw, gchk_yellow ? ", YELLOW SCREEN" : "");
+        CHECK(gchk_bad == 0, "%ld wrong bytes read by the running game", gchk_bad);
+        CHECK(!gchk_yellow, "the game reached its BRK handler");
+        gchk = nullptr;
+        printf(fails ? "MULTICART SIM FAILED (%d)\n" : "MULTICART SIM PASSED\n", fails);
+        delete top;
+        return fails ? 1 : 0;
+    }
 
     // everything the console can see, against the file
     printf("mapper: %d banks, $4000 %s, %s, POKEY %d\n", g.nb,
@@ -768,6 +881,52 @@ int main(int argc, char **argv) {
             for (int j = 0; j < 40; j++) check_read(g, (uint16_t)(0x8000 + (rand() & 0x3FFF)), 6, "sound bank");
         }
         printf("HALT pulled for %ld clocks in all (HALT-free mode: 0 expected)\n", halt_clocks);
+    }
+    // A third bank switch landing on the clock where a copy has just ended with a
+    // second switch waiting (7800basic games switch to a bank and back within a
+    // few cycles, so the 6502 often writes again during a 243 us refill). Swept
+    // so that the write's bank_req falls on every clock around the copy's end.
+    if (g.sg && !g.act && g.mask >= 3) {
+        auto r = top->rootp;
+        auto idle = [&]() {                               // all copies done, nothing pending
+            for (int n = 0; n < 200000; n++) {
+                if (!r->devcart_top__DOT__cp_active && !r->devcart_top__DOT__sw_pend && r->devcart_top__DOT__px_tail == 0) break;
+                tick();
+            }
+            ticks(20);
+        };
+        long hits = 0, trials = 0;
+        int x = 40;                                       // clocks to wait after "48 words left"; aimed below
+        for (int k = 0; k < 120; k++) {
+            int vc = 3 + (k & 1);
+            bus_cycle(0x8000, true, 0); bus_cycle(0xC000, false, 0); idle();
+            bus_cycle(0x8000, true, 1); bus_cycle(0xC000, false, 0);
+            bus_cycle(0x8000, true, 2); bus_cycle(0xC000, false, 0);       // pending while 1 is copied
+            top->a = 0xC000; top->rw = 1;
+            for (int n = 0; n < 200000; n++) {
+                if (r->devcart_top__DOT__cp_active && (0x2000 - (int)r->devcart_top__DOT__cp_dw) <= 48) break;
+                tick();
+            }
+            race_watch = true; race_hit = 0; race_breq = -1; race_start = -1;
+            ticks(x);
+            bus_cycle(0x8000, true, (uint8_t)vc); bus_cycle(0xC000, false, 0);
+            ticks(60);
+            race_watch = false;
+            hits += race_hit; trials++;
+            if (race_breq >= 0 && race_start >= 0) {
+                long dlt = race_breq - race_start;            // > 0: the write came too late
+                x -= (int)dlt;
+                if (dlt == 0) x += rand() % 3 - 1;            // (stay near, with some variety)
+                if (x < 0) x = 0;
+                if (x > 120) x = 120;
+            }
+            int bank = (vc & g.mask) + g.add;
+            for (int j = 0; j < 12; j++) check_read(g, (uint16_t)(0x8000 + (rand() & 0x3FFF)), bank, "third switch (at once)");
+            idle();
+            for (int j = 0; j < 40; j++) check_read(g, (uint16_t)(0x8000 + (rand() & 0x3FFF)), bank, "third switch (after the copies)");
+        }
+        printf("third switch at a copy's end: %ld trials, %ld on the clock the pending copy starts\n", trials, hits);
+        CHECK(hits > 0, "the sweep never hit the clock where the pending copy starts");
     }
     // POKEY: a write must not be taken as a bank switch, and the cart answers reads there
     if (g.pokey == 2) {

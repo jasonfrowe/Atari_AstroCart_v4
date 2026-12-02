@@ -23,7 +23,7 @@
 //   'T'                      -> statistics: "@" + 8 hex words
 //   'Z'                      -> clear statistics: "OK"
 //   'A' mode                 -> arm the bus trace (0 now, 2 from the next bank-switch
-//                               write): "OK"
+//                               write, 3 round and round until a BRK): "OK"
 //   'Y'                      -> trace dump: "@" + 512 entries of 9 hex digits
 //   'W' reg val              -> write a menu register (see "SD card + the menu's registers"): "OK"
 //   'R' reg                  -> read a menu register: 2 hex digits
@@ -58,6 +58,7 @@ module devcart_top #(
     parameter SD_BOOT_CLKS = FREQ / 20,
     parameter BAUD_DIV     = FREQ / 230400,
     parameter HSC_IDLE     = FREQ,        // the HSC's RAM is saved this long after its last write
+    parameter PX_HOLD      = 5,           // 6502 PSRAM reads wait this long into a cycle (cart_bus c_t)
     parameter SEED         = 0            // placement seed: SEED inert flip-flops (hw/devcart/build.sh sweeps it)
 ) (
     input  wire        clk27,
@@ -149,7 +150,7 @@ module devcart_top #(
         .bsel(1'b0), .burst_n(m_burst), .din(ld_din), .issued(m_issued),
         .dout(m_dout), .dbyte(m_dbyte), .dword(m_dword), .rd_valid(m_valid),
         .x_mode(x_mode_q), .x_read(x_read),
-        .x_abort(x_abort), .x_addr(x_addr), .busy1(m_busy1),
+        .x_abort(x_abort), .x_addr(x_addr), .x_burst(x_burst), .busy1(m_busy1),
         .x_write(x_write), .x_wd(x_wd),
         .dout0(m_dout0), .dout1(m_dout1),
         .valid0(m_valid0), .valid1(m_valid1), .busy(m_busy_now), .busy_q(m_busy),
@@ -201,6 +202,7 @@ module devcart_top #(
     reg  [8:0] tr_raddr;
     wire [35:0] tr_rdata;
     wire [1:0] tr_state;
+    wire [8:0] tr_head;
 
     reg        menu_mode;
     wire        px_want;
@@ -215,7 +217,7 @@ module devcart_top #(
     reg [13:0] xw_addr;
     reg [7:0]  xw_data;
 
-    cart_bus #(.MENU(MENU), .MENU_HEX(MENU_HEX)) u_bus (
+    cart_bus #(.MENU(MENU), .MENU_HEX(MENU_HEX), .PX_HOLD(PX_HOLD)) u_bus (
         .clk(clk), .rst_n(rst_n),
         .a_pin(a), .d_pin_in(d), .d_pin_out(d_out), .d_pin_oe(d_oe), .buf_dir(buf_dir),
         .phi2_pin(phi2), .rw_pin(rw), .halt_pin(halt),
@@ -234,7 +236,7 @@ module devcart_top #(
         .st_clear(st_clear), .st_raddr(st_raddr), .st_rdata(st_rdata),
         .dbg_sel(!cart_en), .dbg_addr(dbg_addr), .dbg_data(dbg_data),
         .tr_arm(tr_arm), .tr_mode(tr_mode), .tr_raddr(tr_raddr), .tr_rdata(tr_rdata),
-        .tr_state(tr_state));
+        .tr_state(tr_state), .tr_head(tr_head));
 
     // ------------------------------------------------------------------
     // POKEY + PWM
@@ -271,15 +273,24 @@ module devcart_top #(
     wire [8:0] pcm_sum = {1'b0, pcm0} + {1'b0, pcm1};
     always @(posedge clk) pcm <= (cfg_pokey == 3'd5) ? pcm_sum[8:1] : pcm0;
     assign pk_rdata = pk_ralt ? pk_rdata1 : pk_rdata0;
+    // Both POKEYs are held in reset while the cart is off: a USB load (and
+    // every launch from the menu) turns the cart off, and a POKEY left with
+    // the last game's registers kept sounding until the console was
+    // power-cycled. (Registered: it fans out to both cores as a reset.)
+    reg pk_on;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) pk_on <= 1'b0;
+        else        pk_on <= cart_en;
+    end
     pokey u_pokey2 (
-        .clk(clk), .rst_n(rst_n), .tick(pk_tick),
+        .clk(clk), .rst_n(pk_on), .tick(pk_tick),
         .we(pk_we2_q), .waddr(pk_waddr), .wdata(pk_wdata),
         .raddr(pk_raddr), .rdata(pk_rdata1), .audio_out(pcm1));
     pokey u_pokey (
-        .clk(clk), .rst_n(rst_n), .tick(pk_tick),
+        .clk(clk), .rst_n(pk_on), .tick(pk_tick),
         .we(pk_we_q), .waddr(pk_waddr), .wdata(pk_wdata),
         .raddr(pk_raddr), .rdata(pk_rdata0), .audio_out(pcm0));
-    audio_pwm u_pwm (.clk(clk), .rst_n(rst_n), .level(cfg_pokey != 3'd0 ? pcm : 8'd0), .pwm_out(audio));
+    audio_pwm u_pwm (.clk(clk), .rst_n(rst_n), .level(cfg_pokey != 3'd0 && pk_on ? pcm : 8'd0), .pwm_out(audio));
 
     // ------------------------------------------------------------------
     // Math unit: in reset (its power-on state) until a game that asks for it runs
@@ -318,6 +329,7 @@ module devcart_top #(
     reg         breq_q;            // bank_req, one clock later, with the compares done
     reg  [7:0]  bnew_q;
     reg         hit_vis, hit_s0, hit_s1;
+    reg         hit_ok;            // the hit_* compares were made with no copy running or pending
     reg         sw_pend;           // a bank switch arrived while copying
     reg  [7:0]  sw_pend_bank;
     reg  [13:0] cp_fw, cp_dw;      // words read from PSRAM / written to the slot (8192 per copy)
@@ -359,6 +371,19 @@ module devcart_top #(
     // the 6502's address settling produced on the console: Tiger-Heli stuck
     // with 518 words of die 1 wrong (build 4c).
     reg  [2:0] px_rage;          // clocks since x_read (saturating)
+    // The 6502's reads of the switched bank are fetched as bursts from the
+    // wanted word to the end of its aligned 32-byte line (cart_bus keeps
+    // the line; linear bursts, never past the line). High Score Cart reads
+    // stay single words. A read in flight is only dropped when the bus
+    // wants a word it will not bring: outside its line, or before the next
+    // word to come.
+    reg  [3:0] x_burst;
+    reg  [3:0] px_left;          // burst words still to come after the next
+    reg  [13:0] px_nxt;          // offset of the next word to come
+    // the read in flight will not bring the word the bus wants
+    wire       px_wont = (px_thsc != px_hsc) ||
+                         (px_thsc ? (px_nxt[13:1] != px_addr[13:1])
+                                  : (px_nxt[13:5] != px_addr[13:5] || px_addr[4:1] < px_nxt[4:1]));
 
     // ------------------------------------------------------------------
     // High Score Cart (cfg_hsc). Its 4K ROM and 2K RAM live in PSRAM, in the
@@ -415,7 +440,7 @@ module devcart_top #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             x_read <= 1'b0; x_abort <= 1'b0; x_addr <= 22'd0; px_busy <= 1'b0;
-            px_valid <= 1'b0; px_tag <= 14'd0; px_thsc <= 1'b0; px_data <= 16'd0; px_bank_r <= 8'd0; px_rage <= 3'd7;
+            px_valid <= 1'b0; px_tag <= 14'd0; px_thsc <= 1'b0; px_data <= 16'd0; px_bank_r <= 8'd0; px_rage <= 3'd7; x_burst <= 4'd0; px_left <= 4'd0; px_nxt <= 14'd0;
             x_write <= 1'b0; x_wd <= 8'd0; bg_t <= 4'd0; hq_v <= 4'd0; hq_a <= 44'd0; hq_d <= 32'd0;
             hwq_v <= 1'b0; hwq_a <= 11'd0; hwq_d <= 8'd0; hwq_hit <= 4'd0;
             fw_pend <= 1'b0; fw_hit <= 1'b0; fw_i <= 2'd0; fw_tag <= 14'd0; hs_dirty <= 1'b0; hs_idle <= 28'd0;
@@ -446,7 +471,10 @@ module devcart_top #(
                     end else if (!m_busy1 && !sv_fly) begin
                         x_read    <= 1'b1;
                         x_addr    <= px_hsc ? {8'hFF, px_addr[13:1], 1'b0} : {px_bank, px_addr[13:1], 1'b0};
-                        px_tag    <= px_addr;
+                        x_burst   <= px_hsc ? 4'd0 : ~px_addr[4:1];          // (15 - word: to the line's end)
+                        px_left   <= px_hsc ? 4'd0 : ~px_addr[4:1];
+                        px_tag    <= px_hsc ? px_addr : {px_addr[13:1], 1'b0};   // (HSC: the exact byte)
+                        px_nxt    <= px_hsc ? px_addr : {px_addr[13:1], 1'b0};
                         px_thsc   <= px_hsc;
                         px_bank_r <= px_bank;
                         px_busy   <= 1'b1;
@@ -456,6 +484,7 @@ module devcart_top #(
                     // ---- the die is free for the rest of this bus cycle ----
                     if (|hq_v) begin
                         x_write <= 1'b1;
+                        x_burst <= 4'd0;
                         x_addr  <= {8'hFF, 3'b010, hq_a[11*hq_ci +: 11]};
                         x_wd    <= hq_d[8*hq_ci +: 8];
                         hq_v[hq_ci] <= 1'b0;
@@ -464,14 +493,17 @@ module devcart_top #(
                         x_addr  <= {8'hFF, 3'b010, sv_blk, sv_n[8:1], 1'b0};
                         sv_need <= 1'b0;
                         sv_fly  <= 1'b1;
+                        x_burst <= 4'd0;
                     end
                 end
             end else if (m_valid1) begin
                 px_valid <= px_thsc || (px_bank_r == px_bank);
                 px_data  <= m_dout1;
-                px_busy  <= 1'b0;
-            end else if (px_rage >= 3'd5 && ((px_want && (px_tag != px_addr || px_thsc != px_hsc)) ||
-                                              (!px_thsc && px_bank_r != px_bank))) begin
+                px_tag   <= px_nxt;              // (px_tag: the word in px_data; px_nxt: the next to come)
+                px_nxt   <= px_nxt + 14'd2;
+                if (px_left == 4'd0) px_busy <= 1'b0;
+                px_left  <= px_left - 4'd1;
+            end else if (px_rage >= 3'd5 && ((px_want && px_wont) || (!px_thsc && px_bank_r != px_bank))) begin
                 x_abort <= 1'b1;                 // the 6502 has moved on: drop this read
                 px_busy <= 1'b0;
             end
@@ -547,7 +579,7 @@ module devcart_top #(
             cp_st <= 2'd0; cp_runtime <= 1'b0;
             slot1_bank <= 8'hFF; sw_pend <= 1'b0; sw_pend_bank <= 8'd0;
             slot0_bank <= 8'd0; slot0_ok <= 1'b0; cur_alt <= 1'b0;
-            breq_q <= 1'b0; bnew_q <= 8'd0; hit_vis <= 1'b0; hit_s0 <= 1'b0; hit_s1 <= 1'b0;
+            breq_q <= 1'b0; bnew_q <= 8'd0; hit_vis <= 1'b0; hit_s0 <= 1'b0; hit_s1 <= 1'b0; hit_ok <= 1'b0;
             sw_we <= 1'b0; sw_word <= 15'd0; sw_data <= 16'd0; our_halt <= 1'b0;
             cfg_slot <= 2'd0; cfg_busy <= 1'b0;
             cp_fw <= 14'd0; cp_dw <= 14'd0; dr_ph <= 1'b0;
@@ -560,10 +592,17 @@ module devcart_top #(
             hit_vis <= (bank_new == vis_bank);
             hit_s0  <= alt_ok && slot0_ok && (bank_new == slot0_bank);
             hit_s1  <= alt_ok && (bank_new == slot1_bank);
+            hit_ok  <= !cp_active && !sw_pend;
+            // A switch is only settled by the compares when nothing is copying or
+            // waiting to be copied, now and when they were made; otherwise it
+            // becomes the pending one (the newest switch always wins). That
+            // includes the one clock where a copy has ended and the pending
+            // switch is about to start: a third switch in that clock used to be
+            // lost (sw_pend cleared below), leaving the 6502 in the wrong bank.
             if (breq_q) begin
-                if (!cp_active && hit_vis) ;                     // already there
-                else if (!cp_active && hit_s0) cur_alt <= 1'b1;  // in the other buffer: instant
-                else if (!cp_active && hit_s1) cur_alt <= 1'b0;
+                if (hit_ok && !cp_active && !sw_pend && hit_vis) ;                     // already there
+                else if (hit_ok && !cp_active && !sw_pend && hit_s0) cur_alt <= 1'b1;  // in the other buffer: instant
+                else if (hit_ok && !cp_active && !sw_pend && hit_s1) cur_alt <= 1'b0;
                 else begin
                     sw_pend      <= 1'b1;
                     sw_pend_bank <= bnew_q;
@@ -594,7 +633,7 @@ module devcart_top #(
                         cfg_slot   <= cfg_slot + 2'd1;
                     end
                 end else if (sw_pend) begin
-                    sw_pend    <= 1'b0;
+                    if (!breq_q) sw_pend <= 1'b0;        // (a switch in this clock stays pending, above)
                     cp_active  <= 1'b1;
                     cp_runtime <= 1'b1;
                     cp_bank    <= sw_pend_bank;
@@ -1211,7 +1250,7 @@ module devcart_top #(
                         rb[0] <= 8'h0A; rb_len <= 6'd1;
                         cs <= C_REPLY;
                     end else begin
-                        tr_raddr <= tr_idx[8:0];
+                        tr_raddr <= tr_idx[8:0] + tr_head;      // (oldest first)
                         wait_go  <= 1'b1;
                         cs       <= C_TR_F;
                     end

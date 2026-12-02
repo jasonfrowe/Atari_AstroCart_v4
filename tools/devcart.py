@@ -7,7 +7,12 @@
   devcart.py stats [--zero]                 counters (bank switches, POKEY writes, PSRAM-served reads, High Score Cart)
   devcart.py zero                           clear statistics
   devcart.py verify GAME.a78                compare PSRAM die 0 vs die 1 over the image (cart goes off)
-  devcart.py trace arm [now|bank]           arm the bus trace (bank: from the next bank-switch write, the default)
+  devcart.py trace arm [now|bank|brk]       arm the bus trace (bank: from the next bank-switch write, the default;
+                                            brk: keeps recording until the 6502 reads the BRK vector $FFFE, then
+                                            stops 48 entries later -- the bus before a 7800basic yellow screen;
+                                            'ident' shows trace state 3 once it has stopped;
+                                            banks: a log of every write to $8000-$BFFF, taken or ignored, until a BRK)
+  devcart.py trace banklog [FILE]           print / save that log (after 'trace arm banks')
   devcart.py trace dump [FILE]              print / save the 512-entry trace
   devcart.py off                            disable the cart (stop driving the bus)
   devcart.py ident
@@ -311,7 +316,8 @@ def cmd_stats(p, zero_after=False):
     p.write(b"T")
     w = p.read_until(b"@", NSTATS)
     for n, v in (("bank switches", w[0]), ("POKEY writes", w[1]), ("writes ignored (HALT)", w[2]),
-                 ("6502 reads from PSRAM", w[3]), ("  ... byte never came", w[4]), ("bank on show", w[5] & 255)):
+                 ("6502 reads from PSRAM", w[3]), ("  ... byte never came", w[4] & 63), ("  ... byte at 26+ clocks", (w[4] >> 6) & 0xFFF),
+                 ("  ... slowest byte (clocks)", (w[4] >> 18) & 63), ("bank on show", w[5] & 255)):
         print(f"  {n:22s} {v:10d}")
     f = w[5] >> 8
     print(f"  {'flags':22s}   halt_en={f >> 2 & 1} holding_halt={f >> 1 & 1} copying={f & 1}")
@@ -349,12 +355,38 @@ def decode_trace(words):
 
 def cmd_trace(p, action, arg):
     if action == "arm":
-        mode = {"now": 0, "bank": 2}[arg or "bank"]
+        mode = {"now": 0, "banks": 1, "bank": 2, "brk": 3}[arg or "bank"]
         p.write(bytes([ord("A"), mode]))
         print(p.readline(), f"(trace armed: {arg or 'bank'})")
         return
     p.write(b"Y")
     words = p.read_until(b"@", 512, timeout=20)
+    if action == "banklog":
+        # {gap[12:0] (x256 clocks), ignored, HALT at PHI2 rise, its run length[4:0], A15-A8, data}
+        lines = ["  entry   gap(us)  ignored  HALT@rise  run  addr  data"]
+        n = 0
+        for i, v in enumerate(words):
+            if v == 0:
+                continue
+            gap = (v >> 23) & 0x1FFF
+            ign = (v >> 22) & 1
+            hw = (v >> 21) & 1
+            run = (v >> 16) & 0x1F
+            a = (v >> 8) & 0xFF
+            dd = v & 0xFF
+            n += ign
+            lines.append(f"  {i:5d} {gap * 256 * CLK_NS / 1000:9.1f}  {'IGNORED' if ign else '       '}  "
+                         f"{'high' if hw else 'LOW '}       {run:3d}   ${a:02X}xx  {dd:02X}")
+        lines.append(f"  {n} of {len(words)} ignored")
+        text = "\n".join(lines) + "\n"
+        if arg:
+            if os.path.exists(arg):
+                sys.exit(f"{arg} exists -- not overwriting (choose another name)")
+            open(arg, "w").write(text)
+            print(f"wrote {len(words)} entries to {arg}")
+        else:
+            sys.stdout.write(text)
+        return
     rows = decode_trace(words)
     lines = ["   time(clk)    ns     dt  HALT R/W ours  addr  data"]
     for t, dt, h, rw, drv, a, dd in rows:
@@ -693,7 +725,7 @@ def main():
                         "from PSRAM while the slot refills. Games started from the menu always run this way; "
                         "without this option a USB-loaded game uses the old HALT + copy")
     s = sub.add_parser("verify"); s.add_argument("file")
-    s = sub.add_parser("trace"); s.add_argument("action", choices=["arm", "dump"]); s.add_argument("arg", nargs="?")
+    s = sub.add_parser("trace"); s.add_argument("action", choices=["arm", "dump", "banklog"]); s.add_argument("arg", nargs="?")
     s = sub.add_parser("hunt", help="repeat 'trace arm now' until the bus visits an address range")
     s.add_argument("prefix"); s.add_argument("ranges", nargs="+", help="hex LO-HI")
     s.add_argument("--tries", type=int, default=600); s.add_argument("--keep", type=int, default=6)

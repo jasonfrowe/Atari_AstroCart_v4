@@ -171,10 +171,15 @@ While a game runs:
 
 ```bash
 python3 tools/devcart.py ident             # is the cart there? -> AC78V4 <enabled> <trace> <bank>
-python3 tools/devcart.py stats             # bank switches, POKEY writes, High Score Cart saves, ...
+python3 tools/devcart.py stats             # bank switches, POKEY writes, High Score Cart saves,
+                                           # and how late the PSRAM-served bytes came (see below)
 python3 tools/devcart.py trace arm now     # record 512 bus cycles from now
 python3 tools/devcart.py trace arm bank    #   ... or from the next bank switch
+python3 tools/devcart.py trace arm brk     #   ... the last 512 before the game hits a BRK
+                                           #       (7800basic's yellow crash screen)
 python3 tools/devcart.py trace dump FILE
+python3 tools/devcart.py trace arm banks   # a log of the last 512 bank-select writes, until a BRK
+python3 tools/devcart.py trace banklog FILE
 python3 tools/devcart.py off               # stop driving the bus
 ```
 
@@ -185,6 +190,13 @@ the menu does it:
 python3 tools/devcart.py sd ls [DIR]                           # a directory, as the menu lists it
 python3 tools/devcart.py sd load DIR/NAME --check GAME.a78     # load, start, compare with a local copy
 ```
+
+If a game crashes, leave the console as it is and run `stats`, then `off`
+and `verify GAME.a78` (are both copies of the game in the cart's memory still
+the same?). In `stats`, "slowest byte" is how many 15 ns clocks after the
+6502's address settled the slowest byte served from PSRAM came, during a
+bank switch; a 6502 cycle is about 37, and on build 9h the console measured
+26 at the worst.
 
 `python3 tools/devcart.py --help` lists everything.
 
@@ -215,6 +227,9 @@ the reference model, green screen for a pass.
 (cd sim/math && make)              # the math unit's Verilog against its reference model
 (cd sim/devcart && make)           # the cart: load, mappers, 6502 and MARIA-style traffic
 (cd sim/multicart && make run)     # menu + SD card model + every mapper, 6502 code included (15 minutes)
+# a game's own code on the 6502 model, every cart read checked against the file;
+# NMOS=7 models the console's slow-rising address lines (see docs/DEVELOPMENT.md)
+(cd sim/multicart && NMOS=7 GAMERUN=15000000 GRSEED=1 ./obj_dir/Vdevcart_top IMAGE.img 1 0 GAME.a78)
 (cd sim/pokey && make)             # POKEY
 tests/mathtest/run_emu.sh          # the math self-test in the a7800 fork
 ```

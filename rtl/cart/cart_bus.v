@@ -31,7 +31,8 @@
 
 module cart_bus #(
     parameter MENU     = 0,
-    parameter MENU_HEX = "menu"
+    parameter MENU_HEX = "menu",
+    parameter PX_HOLD  = 5           // see c_t
 ) (
     input  wire        clk,
     input  wire        rst_n,
@@ -137,15 +138,16 @@ module cart_bus #(
     // Statistics / trace
     input  wire        st_clear,
     input  wire [2:0]  st_raddr,     // 0 bank writes, 1 POKEY writes, 2 writes ignored (HALT),
-    output reg  [23:0] st_rdata,     // 3 PSRAM-served reads, 4 ... that never got their byte
+    output reg  [23:0] st_rdata,     // 3 PSRAM-served reads, 4 {slowest byte (clocks), late (>= 26), never came (sat. 63)}
     input  wire        dbg_sel,      // slot read-back (cart off): the BRAMs are addressed by dbg_addr
     input  wire [15:0] dbg_addr,
     output reg  [7:0]  dbg_data,
     input  wire        tr_arm,       // 1-cycle: arm the trace with tr_mode
-    input  wire [1:0]  tr_mode,      // 0 now, 2 from the next bank-switch write
+    input  wire [1:0]  tr_mode,      // 0 now, 1 bank-write log until a BRK, 2 from the next bank-switch write, 3 until a BRK
     input  wire [8:0]  tr_raddr,
     output reg  [35:0] tr_rdata,
-    output wire [1:0]  tr_state      // 0 idle, 1 armed, 2 recording, 3 full
+    output wire [1:0]  tr_state,     // 0 idle, 1 armed, 2 recording, 3 full
+    output wire [8:0]  tr_head       // oldest entry (mode 3 wraps; 0 otherwise once full)
 );
     // ------------------------------------------------------------------
     // Synchronizers
@@ -338,8 +340,53 @@ module cart_bus #(
     // cpu_cyc is decided further down (it needs the filtered PHI2 edge).
     reg       cpu_cyc;
     reg       selp, selp_r;      // this address is answered from PSRAM (pipelined like sel)
-    reg [7:0] px_byte;
-    reg [14:0] px_cur;           // {HSC, offset}
+    // Line buffer: the 16 words (32 bytes) of one aligned line from PSRAM,
+    // with a valid bit per word. The 6502's reads of the switched bank are
+    // fetched as bursts from the wanted word to the end of its line
+    // (devcart_top), so its next opcodes are usually here already; and the
+    // address Sally shows while her late address bits rise (old AND new for
+    // ~5-7 clocks) is at or below the real one, nearly always in the same
+    // line, so its burst serves that too. (Build
+    // 9f on the console: single-word reads came 29 clocks after the address,
+    // too late now and then: Dungeon Stalker II's yellow screen.) High Score
+    // Words are kept whatever the bus shows when they arrive (9g). High
+    // Score Cart reads do not use it: they keep one byte with its exact
+    // address (hx_*) -- a word holds two bytes, and the one not asked for
+    // may have a write waiting in the queue (devcart_top) that PSRAM has
+    // not seen yet.
+    reg  [15:0] ln_w [0:15];
+    reg  [15:0] ln_v;
+    reg  [9:0]  ln_tag;          // {HSC, offset[13:5]}
+    reg  [7:0]  px_hbyte;
+    wire [15:0] ln_word = ln_w[tag2[4:1]];
+    wire        ln_hit = !tag2[14] && ln_v[tag2[4:1]] && (ln_tag == {1'b0, tag2[13:5]});
+    reg         hx_have;
+    reg  [13:0] hx_tag;
+    reg  [7:0]  hx_byte;
+    wire        hx_hit = tag2[14] && hx_have && (hx_tag == tag2[13:0]);
+    always @(posedge clk) if (px_valid && !px_thsc) ln_w[px_tag[4:1]] <= px_data;
+    // Where are we in the 6502's cycle, judged from the address bus itself
+    // (the PHI2 edge is seen too late for this): the first change of the
+    // (two-sample) address after a quiet bus starts a cycle. A PSRAM read
+    // for the 6502 waits PX_HOLD clocks past it, until Sally's late-rising
+    // address bits are in -- a read for the old-AND-new address she shows
+    // first had to be aborted and cooled down (6 + 3 clocks) when it was
+    // not in the same line (a jump), and the byte came too late.
+    reg  [15:0] a_st;
+    reg  [4:0]  a_q;             // clocks since a_st last changed (saturating)
+    reg  [3:0]  c_t;             // clocks since the cycle began (saturating)
+    wire        c_start = (a_s1 == a_s2) && (a_s2 != a_st) && (a_q >= 5'd8);   // (this clock: c_t is reset)
+    always @(posedge clk) begin
+        if (a_s1 == a_s2 && a_s2 != a_st) begin
+            a_st <= a_s2;
+            a_q  <= 5'd0;
+            if (c_start) c_t <= 4'd0;
+            else if (c_t != 4'd15) c_t <= c_t + 4'd1;
+        end else begin
+            if (a_q != 5'd31) a_q <= a_q + 5'd1;
+            if (c_t != 4'd15) c_t <= c_t + 4'd1;
+        end
+    end
     wire       h1 = in_hsc(a_s1);
     // {HSC, offset} of the address in a_s2, worked out a clock ahead (from a_s1)
     reg  [14:0] tag2;
@@ -349,26 +396,32 @@ module cart_bus #(
     wire       sw2   = px_act && (win_of(a_s2, act_en) == sw_win);       // in the window being refilled
     reg [6:0]  bg_age;           // clocks since the cycle began
     reg [6:0]  bg_idle;
-    reg       px_have, px_hit;
+    reg       px_hit;
     reg [5:0] px_age;
     reg       px_seen;
     reg [23:0] c_px_reads, c_px_miss;    // PSRAM-served 6502 reads; ... that never got their byte
+    reg [5:0]  px_first, c_px_max;       // clocks from the address settling to the byte (this read; slowest)
+    reg [11:0] c_px_late;                // ... reads whose byte came 26 clocks or later (saturating)
+    reg        px_cntl;
     reg        px_cnt, px_cntm;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             selp <= 1'b0; selp_r <= 1'b0; px_want <= 1'b0; px_addr <= 14'd0; px_hsc <= 1'b0;
-            px_byte <= 8'd0; px_cur <= 15'd0; px_have <= 1'b0; px_hit <= 1'b0;
+            px_hit <= 1'b0; ln_v <= 16'd0; ln_tag <= 10'd0; px_hbyte <= 8'd0;
+            hx_have <= 1'b0; hx_tag <= 14'd0; hx_byte <= 8'd0;
             bg_ok <= 1'b0; bg_age <= 7'd0; bg_idle <= 7'd0;
             px_age <= 6'd0; px_seen <= 1'b0; px_cnt <= 1'b0; px_cntm <= 1'b0;
             c_px_reads <= 24'd0; c_px_miss <= 24'd0;
+            px_first <= 6'd0; c_px_max <= 6'd0; c_px_late <= 12'd0; px_cntl <= 1'b0;
         end else begin
             selp    <= cart_en && ((px_act && (win_of(a_s1, act_en) == sw_win) && cpu_cyc) || h1);
             selp_r  <= selp;
-            px_hit  <= px_have && (px_cur == tag2);
+            px_hit  <= ln_hit || hx_hit;
+            px_hbyte <= hx_hit ? hx_byte : tag2[0] ? ln_word[15:8] : ln_word[7:0];
             px_addr <= tag2[13:0];
             px_hsc  <= h2;
-            px_want <= cart_en && rw_s2 && (a_s1 == a_s2) && ((sw2 && cpu_cyc) || h2) &&
-                       !(px_have && px_cur == tag2);
+            px_want <= cart_en && rw_s2 && (a_s1 == a_s2) && ((sw2 && cpu_cyc && !c_start && {28'd0, c_t} >= PX_HOLD) || h2) &&
+                       !(ln_hit || hx_hit);
             // Background PSRAM work may start early in a 6502 cycle that does
             // not read PSRAM itself (another address, or a write: R/W low for
             // three samples) -- it is done before the next cycle wants a byte
@@ -395,26 +448,41 @@ module cart_bus #(
             // (counted a clock later: the address compare is a long path)
             px_cnt  <= (a_s1 != a_s2) && selp_r && rw_s2 && (px_age >= 6'd28);
             px_cntm <= !px_seen;
+            px_cntl <= px_seen && (px_first >= 6'd26);
             if (px_cnt) begin
                 c_px_reads <= c_px_reads + 24'd1;
                 if (px_cntm) c_px_miss <= c_px_miss + 24'd1;
+                if (px_cntl && c_px_late != 12'hFFF) c_px_late <= c_px_late + 12'd1;
+                if (!px_cntm && px_first > c_px_max) c_px_max <= px_first;
             end
             if (a_s1 != a_s2) begin
                 px_age <= 6'd0;
                 px_seen <= 1'b0;
             end else begin
                 if (px_age != 6'd63) px_age <= px_age + 6'd1;
-                if (selp_r && px_hit) px_seen <= 1'b1;
+                if (selp_r && px_hit && !px_seen) begin px_seen <= 1'b1; px_first <= px_age; end
             end
             if (st_clear) begin
-                c_px_reads <= 24'd0; c_px_miss <= 24'd0;
+                c_px_reads <= 24'd0; c_px_miss <= 24'd0; c_px_max <= 6'd0; c_px_late <= 12'd0;
             end
-            if (bank_req || hw_we) px_have <= 1'b0;       // (a new bank, new RAM contents: forget the byte in hand)
-            else if (px_valid && {px_thsc, px_tag} == tag2 && (px_thsc || px_act)) begin
-                px_byte <= px_tag[0] ? px_data[15:8] : px_data[7:0];
-                px_cur  <= {px_thsc, px_tag};
-                px_have <= 1'b1;
-            end else if (!px_act && !px_cur[14]) px_have <= 1'b0;
+            if (bank_req || hw_we) ln_v <= 16'd0;          // (a new bank, new RAM contents: forget the line)
+            if (bank_req || hw_we) ln_v <= 16'd0;          // (a new bank: forget the line)
+            else if (px_valid && !px_thsc && px_act) begin
+                if (ln_tag != {1'b0, px_tag[13:5]}) begin
+                    ln_tag <= {1'b0, px_tag[13:5]};
+                    ln_v   <= 16'd1 << px_tag[4:1];
+                end else
+                    ln_v[px_tag[4:1]] <= 1'b1;
+            end else if (!px_act) ln_v <= 16'd0;
+            // the High Score Cart's byte: only the address asked for, and
+            // only while the bus still asks for it (a read in flight across
+            // a write must not come back stale)
+            if (hw_we) hx_have <= 1'b0;
+            else if (px_valid && px_thsc && px_tag == tag2[13:0]) begin
+                hx_byte <= px_tag[0] ? px_data[15:8] : px_data[7:0];
+                hx_tag  <= px_tag;
+                hx_have <= 1'b1;
+            end
         end
     end
     wire      d1 = cart_en && rw_s1 && drives(a_s1);
@@ -449,7 +517,10 @@ module cart_bus #(
                     ({8{sel_r[3]}} & r1o) | ({8{sel_r[2]}} & r1e) |
                     ({8{sel_r[1]}} & r0o) | ({8{sel_r[0]}} & r0e);
         if (selp_r) begin
-            if (px_hit) data_q <= px_byte;
+            // (only for an address two samples agree on, like the slots: a
+            // one-sample disturbance late in the cycle must not put another
+            // word of the line on the bus as the 6502 latches)
+            if (px_hit && st3) data_q <= px_hbyte;
         end else if (st3)
         data_q <= ({8{sel_r[7]}} & pk_r) |
                   ({8{sel_r[5]}} & r2o) | ({8{sel_r[4]}} & r2e) |
@@ -646,7 +717,7 @@ module cart_bus #(
             3'd1:    st_rdata <= c_pokeywr;
             3'd2:    st_rdata <= c_ignored;
             3'd3:    st_rdata <= c_px_reads;
-            default: st_rdata <= c_px_miss;
+            default: st_rdata <= {c_px_max, c_px_late, (c_px_miss > 24'd63) ? 6'd63 : c_px_miss[5:0]};
         endcase
     end
 
@@ -655,7 +726,13 @@ module cart_bus #(
     // One entry per change of a_s2, HALT or R/W (raw, unfiltered); dt is the
     // number of clocks since the previous entry (saturating at 511). It
     // records from the arming (mode 0) or from the next bank-switch write
-    // (mode 2) until the buffer is full. Observation only.
+    // (mode 2) until the buffer is full. Mode 3 records round and round and
+    // stops TR_POST entries after a BRK (three stack pushes, then $FFFE):
+    // what ran before a 7800basic yellow screen. Mode 1 is a log of every
+    // write cycle to $8000-$BFFF -- taken or ignored as halted -- round and
+    // round, stopped at a BRK: {gap (256-clock units since the previous one,
+    // 13 bits), ignored, HALT at the cycle's PHI2 rise, how long it had kept
+    // that value (5 bits), A15-A8, data}. Observation only.
     // ------------------------------------------------------------------
     reg [35:0] tr_mem [0:511];
     reg [8:0]  tr_wa, tr_wptr;
@@ -664,6 +741,36 @@ module cart_bus #(
     reg        tr_we;
     reg [35:0] tr_wd;
     assign tr_state = tr_st;
+    localparam [5:0] TR_POST = 6'd48;
+    reg        tr_ring, tr_trig;
+    assign tr_head  = tr_ring ? tr_wa : 9'd0;
+    reg  [5:0] tr_post;
+    // the 6502 reading $FFFE (two samples agree, its own cycle, HALT high)
+    // right after three writes to the stack page -- a BRK (or IRQ): PCH, PCL,
+    // P pushed, then the vector. (A plain LDA $FF00,Y also reads $FFFE.)
+    reg        brk_q;
+    reg  [2:0] stk_w;            // the last three 6502 cycles were writes to $01xx
+    // the bank-write log (mode 1)
+    reg        bl_on;
+    reg  [20:0] bl_gap;
+    reg        hw_rise;           // HALT and its run length at this cycle's PHI2 rise
+    reg  [4:0] hr_rise;
+    reg        bl_evt;
+    reg  [35:0] bl_wd;
+    always @(posedge clk) begin
+        if (wp_rise) begin hw_rise <= halt_was; hr_rise <= halt_run; end
+        if (bl_gap != 21'h1FFFFF) bl_gap <= bl_gap + 21'd1;
+        bl_evt <= 1'b0;
+        if (wp_fall && !rw_f && cart_en && a_w[15:14] == 2'b10) begin
+            bl_evt <= 1'b1;
+            bl_wd  <= {bl_gap[20:8], halted_cycle, hw_rise, hr_rise, a_w[15:8], d_w};
+            bl_gap <= 21'd0;
+        end
+    end
+    always @(posedge clk) begin
+        if (wp_fall && !halted_cycle) stk_w <= {stk_w[1:0], !rw_f && a_w[15:8] == 8'h01};
+        brk_q <= (a_s2 == 16'hFFFE) && (a_s1 == a_s2) && rw_s2 && cpu_cyc && halt_s2 && (stk_w == 3'b111);
+    end
     reg  our_halt_d;
     always @(posedge clk) our_halt_d <= our_halt;
     // (a_s1 != a_s2) registered == (a_s2 != a_s3) now, without the compare on this path
@@ -680,7 +787,7 @@ module cart_bus #(
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             tr_st <= 2'd0; tr_wa <= 9'd0; tr_wptr <= 9'd0; tr_dt <= 9'd0;
-            tr_we <= 1'b0; tr_wd <= 36'd0;
+            tr_we <= 1'b0; tr_wd <= 36'd0; tr_ring <= 1'b0; tr_trig <= 1'b0; tr_post <= 6'd0; bl_on <= 1'b0;
         end else begin
             tr_we <= 1'b0;
             if (tr_dt != 9'h1FF) tr_dt <= tr_dt + 9'd1;
@@ -688,16 +795,30 @@ module cart_bus #(
                 tr_st <= (tr_mode == 2'd2) ? 2'd1 : 2'd2;
                 tr_wa <= 9'd0;
                 tr_dt <= 9'd0;
+                tr_ring <= tr_mode[0];                    // modes 1 and 3 wrap
+                bl_on   <= (tr_mode == 2'd1);
+                tr_trig <= 1'b0;
+                tr_post <= TR_POST;
             end else if (tr_st == 2'd1) begin
                 if (inc_bankwr) tr_st <= 2'd2;
+            end else if (tr_st == 2'd2 && bl_on) begin
+                if (bl_evt) begin
+                    tr_we   <= 1'b1;
+                    tr_wptr <= tr_wa;
+                    tr_wd   <= bl_wd;
+                    tr_wa   <= tr_wa + 9'd1;
+                end
+                if (brk_q) tr_st <= 2'd3;
             end else if (tr_st == 2'd2 && tr_evt) begin
                 tr_we   <= 1'b1;
                 tr_wptr <= tr_wa;
                 tr_wd   <= {tr_dt, halt_s2, rw_s2, our_halt, a_s2, d_s2};
                 tr_dt   <= 9'd1;
                 tr_wa   <= tr_wa + 9'd1;
-                if (tr_wa == 9'd511) tr_st <= 2'd3;
+                if (tr_trig) tr_post <= tr_post - 6'd1;
+                if (tr_ring ? (tr_trig && tr_post == 6'd0) : (tr_wa == 9'd511)) tr_st <= 2'd3;
             end
+            if (tr_st == 2'd2 && tr_ring && !bl_on && brk_q) tr_trig <= 1'b1;
         end
     end
 endmodule
