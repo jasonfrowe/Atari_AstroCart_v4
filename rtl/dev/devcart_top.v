@@ -277,10 +277,41 @@ module devcart_top #(
     // every launch from the menu) turns the cart off, and a POKEY left with
     // the last game's registers kept sounding until the console was
     // power-cycled. (Registered: it fans out to both cores as a reset.)
+    // ... and while the console is off: with the FPGA on USB power, switching
+    // the console off leaves the cart enabled, and the last note kept sounding
+    // (POKEY runs on our own clock). The console counts as on while PHI2 rises
+    // 1000-1900 times per 2^16 clocks (0.97 ms; 1.19-1.79 MHz gives 1160-1740);
+    // off after three windows out of range in a row -- the input floats with
+    // the console off, so "any edge" is not enough.
+    reg [15:0] ph_win;
+    reg [10:0] ph_cnt, ph_last;
+    reg [1:0]  ph_bad;
+    reg        con_on;
+    wire       ph_ok = (ph_cnt >= 11'd1000) && (ph_cnt <= 11'd1900);
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            ph_win <= 16'd0; ph_cnt <= 11'd0; ph_last <= 11'd0; ph_bad <= 2'd0; con_on <= 1'b0;
+        end else begin
+            ph_win <= ph_win + 16'd1;
+            if (ph_win == 16'hFFFF) begin
+                ph_last <= ph_cnt;
+                ph_cnt  <= {10'd0, phi2_rise};
+                if (ph_ok) begin
+                    ph_bad <= 2'd0; con_on <= 1'b1;
+                end else if (ph_bad == 2'd2) begin
+                    con_on <= 1'b0;
+                end else begin
+                    ph_bad <= ph_bad + 2'd1;
+                end
+            end else if (phi2_rise && ph_cnt != 11'h7FF) begin
+                ph_cnt <= ph_cnt + 11'd1;
+            end
+        end
+    end
     reg pk_on;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) pk_on <= 1'b0;
-        else        pk_on <= cart_en;
+        else        pk_on <= cart_en && con_on;
     end
     pokey u_pokey2 (
         .clk(clk), .rst_n(pk_on), .tick(pk_tick),
@@ -895,11 +926,11 @@ module devcart_top #(
 
     // Statistics, 8 words: 0-4 from cart_bus (bank writes, POKEY writes, writes
     // ignored under HALT, PSRAM-served reads, ... that never got their byte),
-    // 5 flags + the bank on show, 6 HSC saves / failed saves, 7 HSC state.
+    // 5 flags + the bank on show (+ PHI2 rises in the last 0.97 ms window, console on), 6 HSC saves / failed saves, 7 HSC state.
     reg [31:0] st_misc;
     always @(posedge clk) begin
         case (st_idx[1:0])
-            2'd1:    st_misc <= {19'd0, cfg_math, cfg_hsc, cfg_halt_en, our_halt, cp_active, vis_bank};
+            2'd1:    st_misc <= {7'd0, con_on, ph_last, cfg_math, cfg_hsc, cfg_halt_en, our_halt, cp_active, vis_bank};
             2'd2:    st_misc <= {hs_errs, hs_saves};
             default: st_misc <= {13'd0, hs_dirty, sv_st, hq_ovf};
         endcase

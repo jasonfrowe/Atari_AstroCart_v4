@@ -321,6 +321,7 @@ def cmd_stats(p, zero_after=False):
         print(f"  {n:22s} {v:10d}")
     f = w[5] >> 8
     print(f"  {'flags':22s}   halt_en={f >> 2 & 1} holding_halt={f >> 1 & 1} copying={f & 1}")
+    print(f"  {'console (PHI2)':22s} {'on' if w[5] >> 24 & 1 else 'off':>10s}   PHI2 rises in the last 0.97 ms: {w[5] >> 13 & 0x7FF}")
     hsc = "on" if f & 8 else "off"
     print(f"  {'math unit':22s} {'on' if f & 16 else 'off':>10s}")
     print(f"  {'High Score Cart':22s} {hsc:>10s}   saves to the card {w[6] & 0xFFFF}, failed {w[6] >> 16}, "
